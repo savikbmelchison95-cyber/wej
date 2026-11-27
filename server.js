@@ -1,21 +1,23 @@
-import express from "express";
-import crypto from "node:crypto";
+  if (evt.event_type !== "PAYMENT.CAPTURE.COMPLETED" || seen.has(evt.id)) return;
+  remember(evt.id);
 
-const {
-  PAYPAL_CLIENT_ID, PAYPAL_SECRET, PAYPAL_WEBHOOK_ID,
-  SHOPIFY_STORE, SHOPIFY_TOKEN, SHOPIFY_WEBHOOK_SECRET,
-  PUBLIC_URL,
-} = process.env;
-// En production : PAYPAL_API=https://api-m.paypal.com
-const PP = process.env.PAYPAL_API || "https://api-m.sandbox.paypal.com";
-const SHOP_API = `https://${SHOPIFY_STORE}/admin/api/2025-01/graphql.json`;
-// PayPal n'accepte pas le FCFA (XOF) : on convertit vers cette devise.
-const PAYPAL_CURRENCY = process.env.PAYPAL_CURRENCY || "EUR";
-// Nombre de FCFA pour 1 unité de PAYPAL_CURRENCY (1 EUR = 655,957 FCFA, parité fixe)
-const XOF_PER_UNIT = Number(process.env.XOF_PER_UNIT || 655.957);
+  try {
+    const orderId = evt.resource?.custom_id;
+    if (!orderId) return console.error("Paiement sans custom_id", evt.id);
+    const order = await getOrder(orderId);
+    if (!order) return console.error("Commande introuvable", orderId);
+    if (order.displayFinancialStatus === "PAID") return console.log("Déjà payée :", order.name);
 
-const seen = new Map(); // id -> horodatage, vidé régulièrement
-const remember = (k) => { seen.set(k, Date.now()); };
-setInterval(() => {
-  for (const [k, t] of seen) if (Date.now() - t > 24 * 3600 * 1000) seen.delete(k);
-}, 3600 * 1000).unref();
+    // Contrôle du montant : le total payé doit correspondre à la commande
+    const expected = toPayPalAmount(order.totalPriceSet.shopMoney.amount, order.totalPriceSet.shopMoney.currencyCode);
+    const paid = evt.resource.amount;
+    if (paid.currency_code !== expected.currency || Math.abs(Number(paid.value) - Number(expected.value)) > 0.05) {
+      await setNote(orderId, `ATTENTION : montant PayPal ${paid.value} ${paid.currency_code} différent de l'attendu ${expected.value} ${expected.currency}. À vérifier à la main.`);
+      return console.error("Montant différent", order.name, paid, expected);
+    }
+    const result = await markPaid(orderId);
+    console.log("Commande marquée payée :", order.name, JSON.stringify(result.data?.orderMarkAsPaid?.userErrors || []));
+  } catch (e) {
+    seen.delete(evt.id);
+    console.error("Traitement paiement :", e.message);
+  }
